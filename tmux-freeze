@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""Freeze a running tmux session into a bash script that rebuilds it.
+
+usage: tmux-freeze <session> [output]
+"""
+
+import json
+import os
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+CLAUDE_SESSIONS = Path.home() / ".claude" / "sessions"
+EDITORS         = {"vim", "vi", "nvim", "view", "vimdiff"}
+SWAP_SUFFIXES   = (".swp", ".swo", ".swn")
+STAT_TPGID      = 7
+STAT_START_TIME = 21
+FIELD_SEP       = "\x1f"
+NO_FOREGROUND   = (-1, 0)
+
+PANE_FIELDS = [
+    "window_index", "window_name", "window_layout", "window_active",
+    "window_zoomed_flag", "window_width", "window_height",
+    "automatic-rename",
+    "pane_pid", "pane_active",
+]
+PANE_FORMAT = FIELD_SEP.join("#{" + f + "}" for f in PANE_FIELDS)
+
+
+def tmux(*args) -> subprocess.CompletedProcess:
+    return subprocess.run(["tmux", *args], capture_output=True, text=True)
+
+
+def read_stat(pid: int) -> list | None:
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    # comm may hold spaces or parens, so split after its last ')'
+    return [str(pid), "comm"] + raw[raw.rindex(")") + 2:].split()
+
+
+def read_cmdline(pid: int) -> list:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return []
+    return [a.decode(errors="replace") for a in raw.split(b"\0") if a]
+
+
+def read_cwd(pid: int) -> str:
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return str(Path.home())
+
+
+def find_claude(root_pid: int) -> dict | None:
+    """Claude session of root_pid or any descendant, if one is live."""
+    todo = [root_pid]
+    while todo:
+        pid  = todo.pop()
+        info = CLAUDE_SESSIONS / f"{pid}.json"
+        kids = Path(f"/proc/{pid}/task/{pid}/children")
+        todo += [int(k) for k in kids.read_text().split()] \
+            if kids.exists() else []
+        if not info.exists():
+            continue
+        try:
+            session = json.loads(info.read_text())
+            start   = read_stat(pid)[STAT_START_TIME]
+        except (OSError, ValueError, TypeError) as err:
+            print(f"warn: skipping {info}: {err}", file=sys.stderr)
+            continue
+        # pid files outlive crashed sessions; a reused pid has another start
+        if str(session.get("procStart")) == start:
+            return session
+    return None
+
+
+def vim_files(pid: int) -> list:
+    """Files vim has loaded, read from the swap files it keeps open."""
+    try:
+        fds = [os.readlink(fd) for fd in Path(f"/proc/{pid}/fd").iterdir()]
+    except OSError:
+        return []
+    files = []
+    for swap in filter(lambda t: t.endswith(SWAP_SUFFIXES), fds):
+        name = os.path.basename(swap)[:-len(".swp")]
+        # 'directory=dir//' swaps encode the full path, '/' -> '%'
+        is_full_path = "%" in name
+        files.append(name.replace("%", "/") if is_full_path
+                     else os.path.join(os.path.dirname(swap), name[1:]))
+    return files
+
+
+def inspect_pane(pane_pid: int) -> dict:
+    stat = read_stat(pane_pid)
+    fg   = int(stat[STAT_TPGID]) if stat else pane_pid
+    pane = {"shell_cwd": read_cwd(pane_pid), "cmd": None, "run": False}
+    pane["cwd"] = pane["shell_cwd"]
+    if fg == pane_pid or fg in NO_FOREGROUND:
+        return pane
+
+    argv    = read_cmdline(fg)
+    prog    = os.path.basename(argv[0]) if argv else ""
+    claude  = find_claude(fg)
+    swapped = vim_files(fg) if prog in EDITORS else []
+    pane["cwd"] = claude.get("cwd", read_cwd(fg)) if claude \
+        else read_cwd(fg)
+
+    if claude:
+        pane["cmd"] = f"claude --resume {claude['sessionId']}"
+    elif swapped:
+        cwd     = read_cwd(fg)
+        args    = [os.path.join(cwd, a) for a in argv[1:]]
+        listed  = [a for a in args if os.path.isfile(a)]
+        files   = dict.fromkeys(swapped + listed)
+        pane["cmd"] = shlex.join([prog, *files])
+    elif argv:
+        pane["cmd"] = shlex.join(argv)
+    pane["run"] = bool(claude) or prog in EDITORS
+    return pane
+
+
+def list_panes(session: str) -> list:
+    res = tmux("list-panes", "-s", "-t", session, "-F", PANE_FORMAT)
+    if res.returncode:
+        raise RuntimeError(res.stderr.strip() or "tmux list-panes failed")
+    return [dict(zip(PANE_FIELDS, row.split(FIELD_SEP)))
+            for row in res.stdout.splitlines()]
+
+
+def window_lines(window: dict, is_first: bool) -> list:
+    q      = shlex.quote
+    name   = "" if window["auto_name"] else f'-n {q(window["name"])} '
+    first  = q(window["panes"][0]["shell_cwd"])
+    create = (f'W=$(tmux new-session -d -P -F "#{{window_id}}" -s "$S" '
+              f'{name}-c {first} -x {window["width"]} '
+              f'-y {window["height"]})') if is_first else \
+             (f'W=$(tmux new-window -d -P -F "#{{window_id}}" -t "$S": '
+              f'{name}-c {first})')
+    lines  = [create, 'P0=$(tmux display -p -t "$W" "#{pane_id}")']
+    for i, pane in enumerate(window["panes"][1:], start=1):
+        lines.append(f'P{i}=$(tmux split-window -d -P -F "#{{pane_id}}" '
+                     f'-t "$P{i - 1}" -c {q(pane["shell_cwd"])})')
+        # re-tile each time so later splits never run out of room
+        lines.append('tmux select-layout -t "$W" tiled')
+    lines.append(f'tmux select-layout -t "$W" {q(window["layout"])}')
+
+    for i, pane in enumerate(window["panes"]):
+        keys = f'tmux send-keys -t "$P{i}"'
+        if pane["cwd"] != pane["shell_cwd"]:
+            lines.append(f'{keys} -l {q("cd " + q(pane["cwd"]))}')
+            lines.append(f"{keys} Enter")
+        if pane["cmd"]:
+            lines.append(f"{keys} -l {q(pane['cmd'])}")
+        if pane["cmd"] and pane["run"]:
+            lines.append(f"{keys} Enter")
+        if pane["active"]:
+            lines.append(f'tmux select-pane -t "$P{i}"')
+        if pane["active"] and window["zoomed"]:
+            lines.append(f'tmux resize-pane -Z -t "$P{i}"')
+    if window["active"]:
+        lines.append('ACTIVE="$W"')
+    return lines + [""]
+
+
+def render_script(session: str, windows: list) -> str:
+    header = [
+        "#!/usr/bin/env bash",
+        f"# rebuilds tmux session {shlex.quote(session)}; "
+        "generated by tmux-freeze",
+        "# usage: $0 [session-name]",
+        "set -euo pipefail",
+        "",
+        f'S="${{1:-{session}}}"',
+        'if tmux has-session -t "=$S" 2>/dev/null; then',
+        '    echo "session \'$S\' already exists, pass a new name" >&2',
+        "    exit 1",
+        "fi",
+        "",
+    ]
+    body = []
+    for pos, window in enumerate(windows):
+        body += window_lines(window, pos == 0)
+    footer = [
+        'tmux select-window -t "$ACTIVE"',
+        'if [ -n "${TMUX:-}" ]; then',
+        '    tmux switch-client -t "$S"',
+        "else",
+        '    tmux attach -t "$S"',
+        "fi",
+    ]
+    return "\n".join(header + body + footer) + "\n"
+
+
+def main() -> int:
+    if len(sys.argv) not in (2, 3):
+        print(__doc__.strip().splitlines()[-1], file=sys.stderr)
+        return 2
+    session = sys.argv[1]
+    output  = Path(sys.argv[2] if len(sys.argv) == 3
+                   else f"{session}.tmux.sh")
+    try:
+        rows = list_panes(session)
+    except (RuntimeError, FileNotFoundError) as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 1
+
+    windows = {}
+    for row in rows:
+        window = windows.setdefault(row["window_index"], {
+            "name":   row["window_name"],
+            "auto_name": row["automatic-rename"] == "1",
+            "layout": row["window_layout"],
+            "width":  row["window_width"],
+            "height": row["window_height"],
+            "active": row["window_active"] == "1",
+            "zoomed": row["window_zoomed_flag"] == "1",
+            "panes":  [],
+        })
+        pane = inspect_pane(int(row["pane_pid"]))
+        pane["active"] = row["pane_active"] == "1"
+        window["panes"].append(pane)
+
+    ordered = [windows[k] for k in sorted(windows, key=int)]
+    output.write_text(render_script(session, ordered))
+    output.chmod(0o755)
+    print(f"frozen '{session}' -> {output}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
